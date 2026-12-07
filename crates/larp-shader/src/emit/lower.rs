@@ -2320,8 +2320,18 @@ fn lane_constant_masks(st: &Structured) -> bool {
     false
 }
 
-/// Whether the host GPU is AMD RDNA4 (gfx12) outside Wine, see [`set_host_rdna4`].
-static HOST_IS_RDNA4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether the host GPU is AMD RDNA4 (gfx12) outside Wine ([`HOST_RDNA4_ON`]), see
+/// [`set_host_rdna4`], and whether an offline target fixed it ([`HOST_RDNA4_PINNED`]),
+/// see [`pin_host_rdna4`].
+static HOST_RDNA4: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+const HOST_RDNA4_ON: u8 = 1;
+const HOST_RDNA4_PINNED: u8 = 2;
+
+/// The [`HOST_RDNA4`] state after the runtime reports its adapter (`on`): `None`, no
+/// change, once an offline target is pinned.
+fn host_rdna4_reported(state: u8, on: bool) -> Option<u8> {
+    (state & HOST_RDNA4_PINNED == 0).then_some(if on { HOST_RDNA4_ON } else { 0 })
+}
 
 #[cfg(test)]
 thread_local! {
@@ -2336,18 +2346,27 @@ thread_local! {
 
 /// Tells the translator whether the host GPU is AMD RDNA4 (gfx12, by device ID) and not
 /// under Wine: the `LARP_RDNA4_*` forms default on there only. NVIDIA, Intel, RDNA2/3 and
-/// vkd3d-proton hosts keep the translation they had.
+/// vkd3d-proton hosts keep the translation they had. Ignored once [`pin_host_rdna4`]
+/// fixed an offline target.
 pub fn set_host_rdna4(on: bool) {
-    HOST_IS_RDNA4.store(on, std::sync::atomic::Ordering::Relaxed);
+    use std::sync::atomic::Ordering::Relaxed;
+    let _ = HOST_RDNA4.fetch_update(Relaxed, Relaxed, |s| host_rdna4_reported(s, on));
 }
 
-/// Whether [`set_host_rdna4`] said the host GPU is RDNA4.
+/// Fixes the target of an offline translation (`larp translate`, `LARP_RDNA4`): a host
+/// device made later in the same process ([`set_host_rdna4`]) does not change it.
+pub fn pin_host_rdna4(on: bool) {
+    let on = if on { HOST_RDNA4_ON } else { 0 };
+    HOST_RDNA4.store(on | HOST_RDNA4_PINNED, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`set_host_rdna4`] or [`pin_host_rdna4`] said the host GPU is RDNA4.
 pub fn host_is_rdna4() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_HOST_RDNA4.with(std::cell::Cell::get) {
         return on;
     }
-    HOST_IS_RDNA4.load(std::sync::atomic::Ordering::Relaxed)
+    HOST_RDNA4.load(std::sync::atomic::Ordering::Relaxed) & HOST_RDNA4_ON != 0
 }
 
 /// `0|1` of a switch's value (trimmed); anything else is unset.
@@ -16371,7 +16390,21 @@ mod color_output_tests {
 
 #[cfg(test)]
 mod rdna4_switch_tests {
-    use super::{TEST_HOST_RDNA4, TEST_SWITCHES, parse_switch, rdna4_f16_enabled, rdna4_for};
+    use super::{
+        HOST_RDNA4_ON, HOST_RDNA4_PINNED, TEST_HOST_RDNA4, TEST_SWITCHES, host_rdna4_reported,
+        parse_switch, rdna4_f16_enabled, rdna4_for,
+    };
+
+    /// The runtime's adapter report sets the target until an offline target is pinned; a
+    /// pinned target, RDNA4 or not, stays what `larp translate` said.
+    #[test]
+    fn a_pinned_offline_target_ignores_the_adapter() {
+        assert_eq!(host_rdna4_reported(0, true), Some(HOST_RDNA4_ON));
+        assert_eq!(host_rdna4_reported(HOST_RDNA4_ON, false), Some(0));
+        assert_eq!(host_rdna4_reported(HOST_RDNA4_PINNED, true), None, "general target pinned");
+        let rdna4_pinned = HOST_RDNA4_PINNED | HOST_RDNA4_ON;
+        assert_eq!(host_rdna4_reported(rdna4_pinned, false), None, "RDNA4 target pinned");
+    }
 
     /// Off unless the host is RDNA4; `0` turns it off there; `1` cannot turn it on elsewhere.
     #[test]
