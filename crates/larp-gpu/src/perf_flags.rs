@@ -73,9 +73,34 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
+/// Whether the host GPU is AMD RDNA4 (gfx12) and not under Wine; see [`set_rdna4`].
+static RDNA4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set once when the device is made (before the first translation or
+/// submission): the RDNA4-only defaults follow it. NVIDIA, Intel, RDNA2/3 and
+/// vkd3d-proton hosts keep what they had.
+pub(crate) fn set_rdna4(on: bool) {
+    RDNA4.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`set_rdna4`] said the host GPU is RDNA4.
+pub(crate) fn is_rdna4() -> bool {
+    RDNA4.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether an adapter is AMD RDNA4 (gfx12): only ever an AMD one (`is_amd`,
+/// [`crate::host::Host::is_amd`]), then by DXGI `DeviceId`: Navi 48 (`0x7550`,
+/// `0x7551`: RX 9070 / 9070 XT / 9070 GRE / AI PRO R9700) and Navi 44 (`0x7590`
+/// on: RX 9060 / 9060 XT). Datacenter parts further up the range (`0x75A0`:
+/// CDNA 4) are not RDNA and are left out. Nothing at run time overrides it
+/// (`larp translate` targets RDNA4 offline with `LARP_RDNA4=1` instead).
+pub(crate) fn is_rdna4_adapter(is_amd: bool, device: u32) -> bool {
+    is_amd && (0x7550..=0x759F).contains(&device)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::flag_on;
+    use super::{flag_on, is_rdna4_adapter};
     use std::ffi::OsStr;
 
     #[test]
@@ -94,5 +119,26 @@ mod tests {
                 "{v:?} should turn the flag off"
             );
         }
+    }
+
+    /// AMD RDNA4 adapters by device ID; RDNA2/3, CDNA and other vendors are not.
+    #[test]
+    fn rdna4_is_the_architecture_not_the_vendor() {
+        for (vendor, device, rdna4) in [
+            (0x1002, 0x7550, true),  // Navi 48: RX 9070 XT / 9070 / 9070 GRE
+            (0x1002, 0x7551, true),  // Navi 48: AI PRO R9700
+            (0x1002, 0x7590, true),  // Navi 44: RX 9060 XT
+            (0x1002, 0x744C, false), // Navi 31: RX 7900 XTX (RDNA3)
+            (0x1002, 0x7480, false), // Navi 33: RX 7600 (RDNA3)
+            (0x1002, 0x73BF, false), // Navi 21: RX 6900 XT (RDNA2)
+            (0x1002, 0x75A0, false), // MI350 (CDNA 4)
+            (0x1002, 0x150E, false), // Strix Point iGPU (RDNA 3.5)
+            (0x10DE, 0x7550, false), // NVIDIA, whatever the device ID
+            (0x8086, 0x7550, false), // Intel
+        ] {
+            assert_eq!(is_rdna4_adapter(vendor == 0x1002, device), rdna4, "{vendor:#x}:{device:#x}");
+        }
+        // An RDNA4 device ID on another vendor is not RDNA4.
+        assert!(!is_rdna4_adapter(false, 0x7551));
     }
 }
