@@ -2395,7 +2395,7 @@ pub(super) fn rdna4_for(is_rdna4: bool, over: Option<bool>) -> bool {
 }
 
 /// RDNA4: f32 to f16 narrowing (`f16_bits`) as `dx.op.legacyF32ToF16` of a value made one
-/// an f16 holds exactly first ([`Lower::f16_exact`]), instead of the integer sequence
+/// an f16 holds exactly first ([`Lower::f16_nearest_exact`]), instead of the integer sequence
 /// (some 50 instructions a conversion, which bloats the packing shaders: one matrix kernel
 /// went from 896 console dwords to 87,481 RDNA4 instructions). `LARP_RDNA4_F16=0` turns it off.
 pub fn rdna4_f16_enabled() -> bool {
@@ -5592,52 +5592,39 @@ impl<'a> Lower<'a> {
         self.f16_bits(f, rtz)
     }
 
-    /// `f` (an f32) made a value an f16 holds exactly, as rounding it toward zero (`rtz`)
-    /// or to nearest even gives, so that the host's `f32tof16` has nothing left to round
-    /// (D3D leaves its rounding and overflow to the driver; AMD's and WARP's round toward
-    /// zero, `fptrunc` to `half` included): a normal half's mantissa cut, or rounded, to 10
-    /// bits (`(x + 0xFFF + lsb) & !0x1FFF` on the bits); a denormal half's value a multiple
-    /// of 2^-24 (`trunc` or `round_even(f * 2^24) * 2^-24`, exact; an f32 denormal gives a
-    /// zero of its sign); a finite overflow the largest half, 65504, toward zero, and
-    /// infinity from 65520 to nearest; infinities and NaN as they are.
-    fn f16_exact(&mut self, f: V, rtz: bool) -> V {
+    /// `f` (an f32) rounded to nearest even onto the f16 grid, so that the host's `f32tof16`,
+    /// which rounds toward zero on RDNA4, has nothing left to round: `(|f| + m) - m` with
+    /// `m = 2^(e + 13)`, `e` the exponent of `|f|` held to -14..15 (-14: the denormal halves'
+    /// grid of 2^-24), whose sum's last bit is the half's 2^(e - 10); then `* 2^112 * 2^-112`,
+    /// exact below 65536 and infinity from there (65520 rounds there), so no compare and select
+    /// (the driver makes the clamp one `v_maxmin_u32`); a NaN or infinity as it is; the sign of
+    /// `f` on every result. (An f32 denormal reads as zero or rounds to it.)
+    fn f16_nearest_exact(&mut self, f: V) -> V {
         let c = self.cur;
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        // UMax 39, UMin 40
+        let op = |l: &mut Self, o: u32, a: V, b: V| l.s.op(c, "binary.i32", Attr::ReadNone, l.s.t.i32, o, &[a, b]);
         let magnitude = k(self, 0x7FFF_FFFF);
         let a = self.s.m.bin(c, Bin::And, x, magnitude);
-        let cut = k(self, 0xFFFF_E000);
-        let normal = if rtz {
-            self.s.m.bin(c, Bin::And, x, cut)
-        } else {
-            let (k13, one, half) = (k(self, 13), k(self, 1), k(self, 0xFFF));
-            let lsb = self.s.m.bin(c, Bin::LShr, x, k13);
-            let lsb = self.s.m.bin(c, Bin::And, lsb, one);
-            let up = self.s.m.bin(c, Bin::Add, x, half);
-            let up = self.s.m.bin(c, Bin::Add, up, lsb);
-            self.s.m.bin(c, Bin::And, up, cut)
-        };
-        let up = self.s.m.f32(0x4B80_0000); // 2^24
-        let scaled = self.s.m.bin(c, Bin::Mul, f, up);
-        let whole = self.unary(if rtz { 29 } else { 26 }, scaled); // Round_z, Round_ne
-        let down = self.s.m.f32(0x3380_0000); // 2^-24
-        let den = self.s.m.bin(c, Bin::Mul, whole, down);
-        let den = self.as_int(den);
-        let min_normal = k(self, 0x3880_0000);
-        let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
-        let r = self.s.m.select(c, small, den, normal);
+        let exponent = k(self, 0x7F80_0000);
+        let e = self.s.m.bin(c, Bin::And, x, exponent);
+        let (lowest, highest) = (k(self, 0x3880_0000), k(self, 0x4700_0000)); // 2^-14, 2^15
+        let e = op(self, 39, e, lowest);
+        let e = op(self, 40, e, highest);
+        let k13 = k(self, 13 << 23);
+        let m = self.s.m.bin(c, Bin::Add, e, k13);
+        let m = self.as_float(m);
+        let fa = self.as_float(a);
+        let s = self.s.m.bin(c, Bin::Add, fa, m);
+        let r = self.s.m.bin(c, Bin::Sub, s, m);
+        let (up, down) = (self.s.m.f32(0x7780_0000), self.s.m.f32(0x0780_0000)); // 2^112, 2^-112
+        let r = self.s.m.bin(c, Bin::Mul, r, up);
+        let r = self.s.m.bin(c, Bin::Mul, r, down);
+        let r = self.as_int(r);
         let sign_bit = k(self, 0x8000_0000);
         let sign = self.s.m.bin(c, Bin::And, x, sign_bit);
-        // 65504 toward zero, infinity to nearest.
-        let limit = k(self, if rtz { 0x477F_E000 } else { 0x7F80_0000 });
-        let limit = self.s.m.bin(c, Bin::Or, sign, limit);
-        let infinity = k(self, 0x7F80_0000);
-        let special = self.s.m.cmp(c, pred::IUGE, a, infinity);
-        let big = self.s.m.select(c, special, x, limit);
-        // From here the cut overflows (65536), or the rounding does (65520).
-        let first_over = k(self, if rtz { 0x4780_0000 } else { 0x477F_F000 });
-        let over = self.s.m.cmp(c, pred::IUGE, a, first_over);
-        let r = self.s.m.select(c, over, big, r);
+        let r = self.s.m.bin(c, Bin::Or, r, sign);
         self.as_float(r)
     }
 
@@ -5649,31 +5636,13 @@ impl<'a> Lower<'a> {
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
         if rdna4_f16_enabled() {
-            // On the RDNA4 path, the translator rounds the input before emitting
-            // `legacyF32ToF16`, so the host's conversion has nothing left to round (AMD's
-            // and WARP's round toward zero, `fptrunc` to `half` included: 65520 gave 65504,
-            // not infinity). A NaN takes the integer encoding below (its sign, the top of
-            // its payload, quieted), and every result the input's sign.
-            let p = self.f16_exact(f, rtz);
-            let h = self.s.op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[p]);
-            let x = self.as_int(f);
-            let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-            let (k13, k16) = (k(self, 13), k(self, 16));
-            let low15 = k(self, 0x7FFF);
-            let h = self.s.m.bin(c, Bin::And, h, low15);
-            let magnitude = k(self, 0x7FFF_FFFF);
-            let a = self.s.m.bin(c, Bin::And, x, magnitude);
-            let infinity = k(self, 0x7F80_0000);
-            let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
-            let payload = self.s.m.bin(c, Bin::LShr, a, k13);
-            let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
-            let payload = self.s.m.bin(c, Bin::And, payload, low10);
-            let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
-            let r = self.s.m.select(c, is_nan, nan, h);
-            let t = self.s.m.bin(c, Bin::LShr, x, k16);
-            let m = k(self, 0x8000);
-            let sign = self.s.m.bin(c, Bin::And, t, m);
-            return self.s.m.bin(c, Bin::Or, r, sign);
+            // AMD's `legacyF32ToF16` on RDNA4 is the console's conversion toward zero, bit for
+            // bit (the f16 sweep tests hold it to that on the hardware): 65520 gives 65504,
+            // not infinity; denormal halves exact; a NaN its sign and the top of its payload,
+            // quieted; every result the input's sign. A conversion toward zero is left to it
+            // whole, one to nearest is rounded first. (WARP's gives every NaN as 0x7FFF.)
+            let p = if rtz { f } else { self.f16_nearest_exact(f) };
+            return self.s.op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[p]);
         }
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);

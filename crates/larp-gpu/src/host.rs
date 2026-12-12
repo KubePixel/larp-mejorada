@@ -2534,7 +2534,18 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
             // submitting thread does. Collect DRED here too, or that first
             // failure loses the fault address and command-list breadcrumbs.
             if dred_on() && !has_dred_report(&text) {
-                text.push_str(&host.removal_data(&[]));
+                // The list the card stopped in is in a flight still in the
+                // line, not this thread's: give their lists, or the report
+                // cannot pair the markers with their texts (pipeline names).
+                let line = match LINE.try_lock() {
+                    Ok(line) => Some(line),
+                    Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+                    Err(std::sync::TryLockError::WouldBlock) => None,
+                };
+                let runs: Vec<&HostList> = line.as_deref().map_or_else(Vec::new, |line| {
+                    flights_of(line).into_iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect()
+                });
+                text.push_str(&host.removal_data(&runs));
             }
             log_removal_context();
         }

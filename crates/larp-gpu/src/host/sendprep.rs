@@ -26,6 +26,16 @@ use crate::object::This;
 const PARTS: usize = 2;
 /// Minimum total submission weight before splitting is worthwhile.
 const MIN_WEIGHT: u64 = 96;
+/// The same on AMD: the house scene on an RX 9070 XT left 4-8 ms a frame of
+/// "a submission not yet sent" with `MIN_WEIGHT`, so lighter submissions are
+/// split there too (46.6 vs 45.0 fps at 5k draws, 3 runs each).
+const MIN_WEIGHT_AMD: u64 = 32;
+
+/// The split threshold for this host's card.
+fn min_weight(host: &super::Host) -> u64 {
+    static AMD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *AMD.get_or_init(|| host.is_amd()) { MIN_WEIGHT_AMD } else { MIN_WEIGHT }
+}
 /// Maximum failed cut checks before sending the remainder as one group.
 const MAX_TRIES: usize = 4;
 
@@ -225,13 +235,19 @@ fn is_cut_safe(p: &Prefix, rest: &[Summary]) -> bool {
 }
 
 /// Computes group boundaries `[0, ..., sums.len()]` for `sums`.
+#[cfg(test)]
 fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
+    plan_bounds_at(sums, MIN_WEIGHT)
+}
+
+/// [`plan_bounds`] with the split threshold `min_weight`.
+fn plan_bounds_at(sums: &[Summary], min_weight: u64) -> Vec<usize> {
     let n = sums.len();
     if n < 2 {
         return vec![0, n];
     }
     let total: u64 = sums.iter().map(|s| s.weight).sum();
-    if total < MIN_WEIGHT {
+    if total < min_weight {
         return vec![0, n];
     }
     let targets: [u64; PARTS - 1] = [total >> 1];
@@ -265,20 +281,20 @@ fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
 /// Cheap zero-allocation weight pre-check: returns `true` only if `hosts`
 /// reaches `MIN_WEIGHT`, stopping as soon as the threshold is crossed so small
 /// submissions skip cloning `line` and allocating per-list `Summary` vectors.
-fn reaches_min_weight(hosts: &[Vec<&super::HostList>]) -> bool {
+fn reaches_min_weight(hosts: &[Vec<&super::HostList>], min_weight: u64) -> bool {
     let mut weight = 0u64;
     for group in hosts {
         for h in group {
             let d = h.deferred();
             weight += 1 + d.copies.len() as u64;
-            if weight >= MIN_WEIGHT {
+            if weight >= min_weight {
                 return true;
             }
             for step in &d.copies {
                 match step {
                     &super::Step::Copy(_, _, len, _) | &super::Step::Fill(_, _, len, _) => {
                         weight += (len >> 16) as u64;
-                        if weight >= MIN_WEIGHT {
+                        if weight >= min_weight {
                             return true;
                         }
                     }
@@ -302,7 +318,8 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
     }
     let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
     let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
-    if !reaches_min_weight(&hosts) {
+    let min = min_weight(host);
+    if !reaches_min_weight(&hosts, min) {
         drop(hosts);
         let (taken, order) = crate::list::detach(lists);
         host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2]);
@@ -313,7 +330,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
         (line.written.clone(), line.by_copy.clone())
     };
     let sums: Vec<Summary> = hosts.iter().map(|h| summary(h, Some((&written, &by_copy)))).collect();
-    let bounds = plan_bounds(&sums);
+    let bounds = plan_bounds_at(&sums, min);
     for pair in bounds.windows(2) {
         let (taken, order) = crate::list::detach(&lists[pair[0]..pair[1]]);
         host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2]);
@@ -322,7 +339,19 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{K_COPY, K_REFRESH, Summary, page_align, plan_bounds};
+    use super::{K_COPY, K_REFRESH, MIN_WEIGHT, MIN_WEIGHT_AMD, Summary, page_align, plan_bounds, plan_bounds_at};
+
+    #[test]
+    fn amd_threshold_splits_lighter_submissions() {
+        // Weight 40: whole under the default threshold, split under AMD's.
+        let sums: Vec<Summary> = (0..4).map(|_| Summary { weight: 10, ..Default::default() }).collect();
+        assert_eq!(plan_bounds_at(&sums, MIN_WEIGHT), vec![0, 4]);
+        assert_eq!(plan_bounds_at(&sums, MIN_WEIGHT_AMD), vec![0, 2, 4]);
+        // Still only where the cut is safe.
+        let mut run = sums;
+        run[3].run = true;
+        assert_eq!(plan_bounds_at(&run, MIN_WEIGHT_AMD), vec![0, 4]);
+    }
 
     #[test]
     fn splits_independent_heavy_lists_into_groups() {

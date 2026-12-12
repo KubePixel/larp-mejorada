@@ -2066,8 +2066,13 @@ mod gpu {
             run_cases(&shader, cases, |backend, [x, ..], got| {
                 ran.insert(format!("{form} on {backend}"));
                 let want = want(x);
+                // The RDNA4 form leaves NaNs to the host's conversion, which on RDNA4 is the
+                // console's; WARP (never the host of that form outside these tests) gives
+                // every NaN as 0x7FFF with its sign.
+                let warp_nan = rdna4 && backend == "warp" && x & 0x7FFF_FFFF > INF;
+                let warp_nan = warp_nan.then_some((x >> 16 & 0x8000) as u16 | 0x7FFF);
                 for half in halves(got) {
-                    if half != want {
+                    if half != want && Some(half) != warp_nan {
                         wrong.push(format!("{form} on {backend}: {x:#010x} gives {half:#06x}, want {want:#06x}"));
                     }
                 }
@@ -2093,5 +2098,36 @@ mod gpu {
         let cvt = [vop1(0x00A, 0, vgpr(1))];
         let cases: Vec<[u32; 4]> = F16_EDGES.iter().map(|&x| [x, 0, 0, 0]).collect();
         check_f16_forms(&cvt, &cases, |got| vec![got as u16], f16_nearest);
+    }
+
+    /// Every finite half's value, the tie between it and the next one up and the f32s on
+    /// either side of that tie, the sign alternating: where the RDNA4 form's own rounding
+    /// (before the host's `f32tof16`) can go wrong, in all 31,744 places.
+    fn f16_sweep() -> Vec<[u32; 4]> {
+        let value = |h: u32| match h {
+            0..0x400 => h as f32 * f32::from_bits(0x3380_0000), // h x 2^-24
+            _ => f32::from_bits(((h >> 10) + 112) << 23 | (h & 0x3FF) << 13),
+        };
+        let mut cases = Vec::new();
+        for h in 0..0x7C00 {
+            let sign = (h & 1) << 31;
+            let tie = ((value(h) + value(h + 1)) * 0.5).to_bits();
+            for x in [value(h).to_bits(), tie - 1, tie, tie + 1] {
+                cases.push([x | sign, x | sign, 0, 0]);
+            }
+        }
+        cases
+    }
+
+    #[test]
+    fn f16_rtz_sweep_matches_bits() {
+        let pkrtz = [vop2(0x2F, 0, vgpr(1), 2)];
+        check_f16_forms(&pkrtz, &f16_sweep(), |got| vec![got as u16, (got >> 16) as u16], f16_toward_zero);
+    }
+
+    #[test]
+    fn f16_nearest_sweep_matches_bits() {
+        let cvt = [vop1(0x00A, 0, vgpr(1))];
+        check_f16_forms(&cvt, &f16_sweep(), |got| vec![got as u16], f16_nearest);
     }
 }
