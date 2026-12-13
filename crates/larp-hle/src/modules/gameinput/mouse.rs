@@ -2632,6 +2632,12 @@ fn map_route(wheel_only: bool, message: u32) -> MapRoute {
     MapRoute { let_go: true, to_map }
 }
 
+/// Whether the player used a pad last (no device yet counts as not).
+#[cfg(any(windows, test))]
+fn pad_was_last(last: Option<super::LastInput>) -> bool {
+    matches!(last, Some(super::LastInput::Pad | super::LastInput::PlayStationPad))
+}
+
 #[cfg(windows)]
 fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
@@ -2703,7 +2709,19 @@ pub fn handle_window_message(
         }
     }
     if on_map {
-        let route = map_route(crate::mapmouse::wheel_only(), message);
+        // Played on the pad: the map keeps the mouse captured (no cursor), as with
+        // LARP_MAP_MOUSE=wheel, and takes it back if it was let go; a deliberate move or a
+        // button of the mouse notes it used and lets it go as before.
+        let pad_last = pad_was_last(super::last_input());
+        if pad_last
+            && MAP_RELEASED.load(Ordering::Relaxed)
+            && !owns_capture(target)
+            && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target)
+            && set_capture(hwnd, true)
+        {
+            MAP_RELEASED.store(false, Ordering::Relaxed);
+        }
+        let route = map_route(crate::mapmouse::wheel_only() || pad_last, message);
         if route.let_go && owns_capture(target) {
             set_capture(hwnd, false);
             MAP_RELEASED.store(true, Ordering::Relaxed);
@@ -3718,6 +3736,10 @@ mod tests {
     fn gamepad_cursor_hides_only_over_foreground_client_area() {
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
         assert!(should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCLIENT as isize, true));
+        assert!(pad_was_last(Some(super::super::LastInput::Pad)));
+        assert!(pad_was_last(Some(super::super::LastInput::PlayStationPad)));
+        assert!(!pad_was_last(Some(super::super::LastInput::KeyboardMouse)));
+        assert!(!pad_was_last(None));
         assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCAPTION as isize, true));
         assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTLEFT as isize, true));
         assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCLIENT as isize, false));

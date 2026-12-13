@@ -114,6 +114,22 @@ static NOT_FED: AtomicBool = AtomicBool::new(false);
 
 /// The title-side hooks are all in: announcements will come. Without this
 /// the heap is not fed.
+/// The fed heap's buffer as the CPU maps it, once a fill took a mapped
+/// one ([`fill`]); null while the feed queues copies.
+static DIRECT: std::sync::atomic::AtomicPtr<u8> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// Whether the fed heap is to be made in card memory the CPU maps: on AMD
+/// cards (`GPU_UPLOAD`), unless `LARP_FED_DIRECT=0`. Read once.
+pub(crate) fn direct_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::host::host().is_some_and(|h| h.is_amd())
+            && std::env::var("LARP_FED_DIRECT").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, "the fed graphics heap in card memory the CPU writes directly (LARP_FED_DIRECT)");
+        on
+    })
+}
+
 pub fn hooked() {
     HOOKED.store(true, Ordering::Relaxed);
 }
@@ -235,7 +251,11 @@ struct Feed {
     follow: Follow,
 }
 
-static FEED: Mutex<Feed> = Mutex::new(Feed {
+// SAFETY: a shared borrow of the feed ([`written_mapped`]) reads its heap's range and the card's own ranges;
+// the upload memory's mapped pointers (`Staging`) are read and written only through an exclusive one.
+unsafe impl Sync for Feed {}
+
+static FEED: std::sync::RwLock<Feed> = std::sync::RwLock::new(Feed {
     heap: None,
     queued: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
@@ -266,12 +286,77 @@ pub(crate) fn check_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("LARP_HEAP_CHECK").is_some_and(|v| v == "1"))
 }
 
-fn feed() -> std::sync::MutexGuard<'static, Feed> {
-    FEED.lock().unwrap_or_else(|e| e.into_inner())
+fn feed() -> std::sync::RwLockWriteGuard<'static, Feed> {
+    FEED.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The heap's bytes in stripes of [`STRIPE`], each with a lock ([`stripes`]): announcements that write the
+/// mapped card buffer share the feed's lock, and two whose bytes meet in a stripe go one after the other.
+const STRIPE: usize = 1 << 16;
+static STRIPES: [Mutex<()>; 256] = [const { Mutex::new(()) }; 256];
+
+/// The locks of the stripes the heap's bytes `[from, to)` (offsets, not empty) lie in, taken in the locks'
+/// order whatever the range, so two announcements never hold one each and wait for the other's. One or two
+/// stripes (nearly every announcement) take no memory.
+fn stripes(from: usize, to: usize) -> ([Option<std::sync::MutexGuard<'static, ()>>; 2], Vec<std::sync::MutexGuard<'static, ()>>) {
+    let lock = |i: usize| STRIPES[i].lock().unwrap_or_else(|e| e.into_inner());
+    let (first, last) = (from / STRIPE, (to - 1) / STRIPE);
+    let n = STRIPES.len();
+    match last - first {
+        0 => ([Some(lock(first % n)), None], Vec::new()),
+        1 => {
+            let (a, b) = (first % n, last % n);
+            let low = lock(a.min(b));
+            ([Some(low), Some(lock(a.max(b)))], Vec::new())
+        }
+        span if span >= n => ([None, None], (0..n).map(lock).collect()),
+        _ => {
+            let mut which: Vec<usize> = (first..=last).map(|i| i % n).collect();
+            which.sort_unstable();
+            ([None, None], which.into_iter().map(lock).collect())
+        }
+    }
+}
+
+/// [`written`] where the heap's card buffer is mapped ([`DIRECT`]): the bytes go into it at once and nothing
+/// is queued, so the feed is only read (its range, the card's own ranges) and announcements share its lock.
+/// Sampled in the world, the recording threads together stood some 10 ms a frame at the lock they each took
+/// alone for this. Each range's bytes are still taken in one section of a lock ([`stripes`]), so a later copy
+/// of the same bytes holds later bytes. False: not mapped (or no heap yet), and the announcement goes the
+/// other way.
+#[cfg(not(feature = "diagnostics"))]
+fn written_mapped(address: usize, end: usize, event: Event) -> bool {
+    if DIRECT.load(Ordering::Acquire).is_null() {
+        return false;
+    }
+    let feed = FEED.read().unwrap_or_else(|e| e.into_inner());
+    // Again under the lock: the fill sets it, or takes it back, with the lock held alone.
+    let direct = DIRECT.load(Ordering::Acquire);
+    let Some(heap) = feed.heap.as_ref().filter(|_| !direct.is_null()) else {
+        return false;
+    };
+    let (start, from, to) = (heap.start, address.max(heap.start), end.min(heap.end));
+    if from < to {
+        let _held = stripes(from - start, to - start);
+        let mut kept = 0;
+        for (a, b) in outside(from, to, &feed.cards_own) {
+            // SAFETY: `[a, b)` lies in the heap `[start, end)`, whose buffer is mapped whole at `direct` for
+            // the run.
+            take(a, unsafe { direct.add(a - start) }, b - a);
+            kept += b - a;
+            count(2 * event as usize, 1);
+            count(2 * event as usize + 1, (b - a) as u64);
+        }
+        if kept < to - from {
+            count(REFUSED, 1);
+            count(REFUSED + 1, (to - from - kept) as u64);
+        }
+    }
+    true
 }
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
-    let released = match FEED.try_lock() {
+    let released = match FEED.try_write() {
         Ok(mut feed) => feed.staging.trim(finished, now),
         Err(_) => return,
     };
@@ -386,6 +471,15 @@ impl Feed {
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+        // The heap's buffer in card memory the CPU maps: the bytes go there
+        // at once, where the card reads them, with no copy to queue.
+        let direct = DIRECT.load(Ordering::Acquire);
+        if !direct.is_null() && !cfg!(feature = "diagnostics") {
+            // SAFETY: `[from, to)` lies in the heap `[start, end)`, whose
+            // buffer is mapped whole at `direct` for the run.
+            take(from, unsafe { direct.add(from - start) }, to - from);
+            return Ok(());
+        }
         let len = (to - from) as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
@@ -436,7 +530,10 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
+        // Mapped: the fill and every announcement after it write in place.
+        DIRECT.store(shadow.cpu_map(), Ordering::Release);
         if let Err(want) = feed.queue(start, start, end, &mut made) {
+            DIRECT.store(std::ptr::null_mut(), Ordering::Release);
             #[cfg(feature = "diagnostics")]
             {
                 feed.model = None;
@@ -639,6 +736,10 @@ pub fn written(address: usize, len: usize, event: Event) {
     // Outside the heap, once its range is known: no lock.
     let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
     if stop != 0 && (address >= stop || end <= start) {
+        return;
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    if written_mapped(address, end, event) {
         return;
     }
     // Where the bytes not yet queued begin, and upload memory made for the
@@ -1832,6 +1933,32 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Stripes' locks: ranges that meet wait for each other, ranges apart do not, and a range over every
+    /// stripe and one that wraps past the last are taken without two threads holding one each.
+    #[test]
+    fn stripes_keep_meeting_ranges_apart_and_let_the_rest_through() {
+        let held = stripes(3 * STRIPE + 5, 3 * STRIPE + 9);
+        // Apart: had at once.
+        drop(stripes(7 * STRIPE, 9 * STRIPE));
+        // Meeting (the same stripe, and the same lock a whole turn of stripes later): not had until let go.
+        for from in [3 * STRIPE + 100, (3 + STRIPES.len()) * STRIPE] {
+            assert!(STRIPES[(from / STRIPE) % STRIPES.len()].try_lock().is_err());
+        }
+        drop(held);
+        let threads: Vec<_> = (0..4usize)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    for i in 0..2000usize {
+                        let from = ((i * 37 + t * 101) % 600) * STRIPE / 2;
+                        let len = [1, STRIPE, 3 * STRIPE, 300 * STRIPE][(i + t) % 4];
+                        drop(stripes(from, from + len));
+                    }
+                })
+            })
+            .collect();
+        threads.into_iter().for_each(|t| t.join().unwrap());
+    }
 
     fn old_outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
         let mut out = Vec::new();

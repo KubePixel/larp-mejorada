@@ -124,6 +124,12 @@ pub(crate) struct Shadow {
     /// up to it at its making and at each range the title announces
     /// written; what shaders write stays in it.
     fed: bool,
+    /// Of the fed heap made in card memory the CPU maps
+    /// ([`crate::heapfeed::direct_wanted`]): `buffer` mapped, where the
+    /// feed writes announced bytes in place of queuing copies; null
+    /// otherwise. (Buffer objects' copies so made measured slower: the
+    /// card's reads of them cost more than the copies saved.)
+    cpu_map: *mut u8,
     /// Of the fed heap: the host heap `buffer` is placed over, for buffers
     /// of the same bytes on another element grid ([`Shadow::on_element`]).
     lines: Option<Lines>,
@@ -1824,6 +1830,12 @@ impl Shadow {
         (self.start, self.len)
     }
 
+    /// The copy's buffer as the CPU maps it, if it lies in such memory
+    /// ([`Shadow::fed_copy`]); null otherwise.
+    pub(crate) fn cpu_map(&self) -> *mut u8 {
+        self.cpu_map
+    }
+
     /// The offset of a title address in the copy, if it lies in it.
     pub(crate) fn offset_in(&self, address: u64) -> Option<u64> {
         address.checked_sub(self.start).filter(|&at| at < self.len)
@@ -2037,6 +2049,7 @@ impl Shadow {
             taken: false,
             pieces: false,
             fed: false,
+            cpu_map: std::ptr::null_mut(),
             lines: None,
             uploaded: None,
             readback: None,
@@ -2153,7 +2166,19 @@ impl Shadow {
     /// the copies of memory the GPU owns.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+        let host = host()?;
+        let mapped = if crate::heapfeed::direct_wanted() {
+            host.uav_buffer_in_mapped_heap(crate::hostmem::Pool::FedHeap, size, LEAD)
+        } else {
+            None
+        };
+        let (buffer, heap, mapped) = match mapped {
+            Some((buffer, heap, data)) => (buffer, heap, data),
+            None => {
+                let (buffer, heap) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+                (buffer, heap, std::ptr::null_mut())
+            }
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2161,6 +2186,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
+        shadow.cpu_map = mapped;
         shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
         Some(shadow)
     }

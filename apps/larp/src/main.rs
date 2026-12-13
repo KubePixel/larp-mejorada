@@ -18,6 +18,7 @@ mod mips;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
+mod phaseorder;
 mod pieces;
 mod recommend;
 mod run;
@@ -235,6 +236,8 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 fn main() -> Result<()> {
     agility::choose();
     larp_core::logging::init();
+    #[cfg(feature = "pgo-dump")]
+    pgo_dump();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
@@ -588,4 +591,23 @@ mod view_limit_tests {
             assert_eq!(view_limit_from_env(value), None, "{value:?}");
         }
     }
+}
+
+/// The PGO counts so far, written every 20 s and then zeroed, so each write merges only
+/// what is new into the `%m` profile (the counters are not atomic: a few counts are lost).
+#[cfg(feature = "pgo-dump")]
+fn pgo_dump() {
+    unsafe extern "C" {
+        fn __llvm_profile_write_file() -> i32;
+        fn __llvm_profile_reset_counters();
+    }
+    std::thread::spawn(|| loop {
+        std::thread::sleep(std::time::Duration::from_secs(20));
+        // SAFETY: the profiler runtime linked in by `-C profile-generate`.
+        unsafe {
+            if __llvm_profile_write_file() == 0 {
+                __llvm_profile_reset_counters();
+            }
+        }
+    });
 }

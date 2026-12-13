@@ -18535,6 +18535,45 @@ impl Host {
         Some((buffer, heap))
     }
 
+    /// [`Host::uav_buffer_in_heap`] in card memory the CPU maps (a heap of
+    /// type `GPU_UPLOAD`), with the buffer mapped: the CPU writes its bytes
+    /// where the card reads them, no copy between. `None` where such a heap
+    /// or the mapping cannot be had (the caller then takes the plain one).
+    pub(crate) fn uav_buffer_in_mapped_heap(
+        &self,
+        pool: Pool,
+        size: u64,
+        lead: u64,
+    ) -> Option<(ID3D12Resource, ID3D12Heap, *mut u8)> {
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: lead.saturating_add(size).max(1),
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        let Some(heap) = made.as_ref().ok().and(heap) else {
+            tracing::warn!(error = ?made.err(), size, "host buffers: no mapped heap in the card's memory");
+            return None;
+        };
+        crate::made::at("card buffer", size);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(size, Ordering::Relaxed);
+        crate::hostmem::heap(pool, &heap);
+        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+        let buffer = self.uav_buffer_from(&heap, lead, size)?;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: a buffer of a CPU-visible heap, mapped whole for the run.
+        if let Err(e) = unsafe { buffer.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut data)) } {
+            tracing::warn!(error = %e, size, "host buffers: a buffer of a mapped heap could not be mapped");
+            return None;
+        }
+        note_buffer("unordered access, over a mapped heap of its own", &buffer, size);
+        Some((buffer, heap, data.cast()))
+    }
+
     /// A heap of `bytes` in the card's memory for buffers only, made zeroed,
     /// counted in `pool` (`crate::hostmem`) until the host destroys it: for
     /// buffers placed in it by its maker ([`Host::uav_buffer_from`],

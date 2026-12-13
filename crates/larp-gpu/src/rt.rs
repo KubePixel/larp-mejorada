@@ -259,6 +259,9 @@ fn make_ready() -> Option<Ready> {
     };
     crate::host::name(&counts, || "host ray tracing counts".into());
     let empty = make_empty(host, &device)?;
+    if host.is_amd() && warm_builds(host, &device).is_none() {
+        tracing::warn!("host ray tracing: the builds' warm-up did not run");
+    }
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
     let counts_gpu = unsafe { counts.GetGPUVirtualAddress() };
@@ -583,6 +586,169 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
     list.close();
     host.execute(&[&list]);
     Some(structure)
+}
+
+/// The kinds of build [`warm_builds`] runs: whether a top level, and the build flags.
+fn warm_kinds() -> Vec<(bool, u32)> {
+    let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+    let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+    let update = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+    let mut kinds = Vec::new();
+    for speed in [fast_trace, fast_build] {
+        for extra in [0, update, ALLOW_COMPACTION, update | ALLOW_COMPACTION] {
+            kinds.push((false, speed | extra));
+        }
+    }
+    for speed in [fast_trace, fast_build] {
+        for extra in [0, update] {
+            kinds.push((true, speed | extra));
+        }
+    }
+    kinds
+}
+
+/// The triangles of [`warm_builds`]' large bottom level and the instances of its large top level:
+/// past the sizes a driver builds by a shorter way.
+const WARM_TRIANGLES: u32 = 4096;
+const WARM_INSTANCES: u32 = 256;
+
+/// AMD: builds of every kind the title's calls make ([`warm_kinds`]: both levels, both speeds,
+/// with an update in place, a compacted size and a compacting copy where the flags allow them),
+/// each at one triangle or instance and at [`WARM_TRIANGLES`] or [`WARM_INSTANCES`], with no
+/// indices, 16-bit and 32-bit ones, run at the set-up and waited for. The driver makes its own
+/// build programs at the first build of each kind an executable name runs (its cache is by
+/// name); left to the title's first builds, the world's first traces hung the device at every
+/// first run of a new name (9 of 9), and with one-triangle builds alone still at 1 of 3. Here
+/// nothing traces what is built.
+fn warm_builds(host: &'static crate::host::Host, device: &ID3D12Device5) -> Option<()> {
+    let update = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+    let perform = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
+    let list = host.new_list().ok()?;
+    let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
+    // The inputs: a grid of small triangles (three vertices each), their indices as 16 and as
+    // 32 bits, and the instances.
+    let corners = 3 * WARM_TRIANGLES as usize;
+    let (at16, at32) = (12 * corners, 14 * corners);
+    let at_instances = (18 * corners).next_multiple_of(64);
+    let len = at_instances + 64 * WARM_INSTANCES as usize;
+    let (inputs, data) = host.upload_buffer(crate::hostmem::Pool::RayTracing, len as u64)?;
+    list.keep(&inputs);
+    // SAFETY: a live buffer.
+    let inputs_gpu = unsafe { inputs.GetGPUVirtualAddress() };
+    // SAFETY: `len` bytes of the upload buffer's mapping; each write lies inside its own part.
+    unsafe {
+        std::ptr::write_bytes(data, 0, len);
+        for t in 0..WARM_TRIANGLES as usize {
+            let (x, y) = ((t % 64) as f32, (t / 64) as f32);
+            let triangle: [f32; 9] = [x, y, 0.0, x + 0.5, y, 0.0, x, y + 0.5, 0.0];
+            std::ptr::copy_nonoverlapping(triangle.as_ptr().cast::<u8>(), data.add(36 * t), 36);
+        }
+        for i in 0..corners {
+            data.add(at16 + 2 * i).cast::<u16>().write_unaligned(i as u16);
+            data.add(at32 + 4 * i).cast::<u32>().write_unaligned(i as u32);
+        }
+    }
+    let geometry = |triangles: u32, index: u32| D3D12_RAYTRACING_GEOMETRY_DESC {
+        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_NONE,
+        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+            Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                Transform3x4: 0,
+                IndexFormat: [DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT][index as usize],
+                VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                IndexCount: if index == 0 { 0 } else { 3 * triangles },
+                VertexCount: 3 * triangles,
+                IndexBuffer: [0, inputs_gpu + at16 as u64, inputs_gpu + at32 as u64][index as usize],
+                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: inputs_gpu, StrideInBytes: 12 },
+            },
+        },
+    };
+    let kinds = warm_kinds();
+    let sizes = buffer(16 * kinds.len() as u64, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?;
+    // SAFETY: a live buffer.
+    let sizes_gpu = unsafe { sizes.GetGPUVirtualAddress() };
+    list.keep(&sizes);
+    let mut bottom = 0u64;
+    let mut builds = 0u32;
+    for (k, &(top, flags)) in kinds.iter().enumerate() {
+        for large in [false, true] {
+            if top && !large {
+                if bottom == 0 {
+                    return None;
+                }
+                // The instances, of the first large bottom level: translated apart, mask 0xFF.
+                for i in 0..WARM_INSTANCES as usize {
+                    let mut instance = [0u32; 16];
+                    (instance[0], instance[5], instance[10]) = (1f32.to_bits(), 1f32.to_bits(), 1f32.to_bits());
+                    instance[3] = (100.0 * i as f32).to_bits();
+                    instance[12] = 0xFF00_0000 | i as u32;
+                    (instance[14], instance[15]) = (bottom as u32, (bottom >> 32) as u32);
+                    // SAFETY: instance `i`'s 64 bytes of the upload buffer's mapping.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(instance.as_ptr().cast::<u8>(), data.add(at_instances + 64 * i), 64);
+                    }
+                }
+            }
+            let count = if large { WARM_INSTANCES } else { 1 };
+            let geometries = [geometry(if large { WARM_TRIANGLES } else { 1 }, (k as u32 + u32::from(large)) % 3)];
+            let inputs = host_inputs(top, flags, count, &geometries, inputs_gpu + at_instances as u64);
+            let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+            // SAFETY: inputs whose descriptions live through the call.
+            unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+            if info.ResultDataMaxSizeInBytes == 0 {
+                continue;
+            }
+            let state = D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
+            let structure = buffer(info.ResultDataMaxSizeInBytes, state, "ray tracing structure")?;
+            let scratch = buffer(
+                info.ScratchDataSizeInBytes.max(info.UpdateScratchDataSizeInBytes).max(256),
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                "ray tracing scratch",
+            )?;
+            // SAFETY: an open list of ours; the buffers live until its submission has run (kept below).
+            unsafe {
+                let gpu = structure.GetGPUVirtualAddress();
+                let mut desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                    DestAccelerationStructureData: gpu,
+                    Inputs: inputs,
+                    SourceAccelerationStructureData: 0,
+                    ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
+                };
+                let size =
+                    (flags & ALLOW_COMPACTION != 0).then(|| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                        DestBuffer: sizes_gpu + 8 * (2 * k as u64 + u64::from(large)),
+                        InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                    });
+                l4.BuildRaytracingAccelerationStructure(&desc, size.as_ref().map(std::slice::from_ref));
+                l4.ResourceBarrier(&[uav_barrier()]);
+                if flags & update != 0 {
+                    desc.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS((flags | perform) as i32);
+                    desc.SourceAccelerationStructureData = gpu;
+                    l4.BuildRaytracingAccelerationStructure(&desc, None);
+                    l4.ResourceBarrier(&[uav_barrier()]);
+                }
+                if flags & ALLOW_COMPACTION != 0 {
+                    let compact = buffer(info.ResultDataMaxSizeInBytes, state, "ray tracing structure")?;
+                    l4.CopyRaytracingAccelerationStructure(
+                        compact.GetGPUVirtualAddress(),
+                        gpu,
+                        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
+                    );
+                    list.keep(&compact);
+                }
+                if !top && large && bottom == 0 {
+                    bottom = gpu;
+                }
+            }
+            builds += 1;
+            list.keep(&structure);
+            list.keep(&scratch);
+        }
+    }
+    list.close();
+    host.execute(&[&list]);
+    tracing::info!(builds, "host ray tracing: the driver's build programs were warmed (AMD)");
+    Some(())
 }
 
 /// A device-local buffer that shaders may write, starting in `state`; `what` it is for, as
@@ -5374,6 +5540,31 @@ mod live_parts_tests {
         let blob = code.expect("compiled DXBC blob");
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);
+    }
+
+    /// The warm-up covers both levels and speeds, an update and a compaction on bottom levels,
+    /// an update on top levels, and builds a bottom level before any top level's instance names it.
+    #[test]
+    fn warm_kinds_cover_what_the_title_builds() {
+        use super::{ALLOW_COMPACTION, warm_kinds};
+        let flag = |f: super::D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS| f.0 as u32;
+        let update = flag(super::D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE);
+        let kinds = warm_kinds();
+        assert!(!kinds[0].0, "a bottom level first");
+        let first_top = kinds.iter().position(|k| k.0).expect("a top level");
+        assert!(kinds[first_top..].iter().all(|k| k.0), "top levels after every bottom level");
+        for speed in [
+            flag(super::D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE),
+            flag(super::D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD),
+        ] {
+            for top in [false, true] {
+                assert!(kinds.contains(&(top, speed)));
+                assert!(kinds.contains(&(top, speed | update)));
+            }
+            assert!(kinds.contains(&(false, speed | ALLOW_COMPACTION)));
+            assert!(kinds.contains(&(false, speed | update | ALLOW_COMPACTION)));
+        }
+        assert!(kinds.iter().all(|k| !k.0 || k.1 & ALLOW_COMPACTION == 0), "no compacted top level");
     }
 
     #[test]

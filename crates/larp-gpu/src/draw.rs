@@ -854,7 +854,7 @@ impl State {
         self.root_uav_slots.clear();
         // The lists name the slots given back: built again at their next
         // bind (the tables stay described).
-        self.table_slots.iter_mut().flatten().for_each(|s| s.built.reuse());
+        self.table_slots.iter_mut().flatten().for_each(SlotTable::reuse_lists);
         for (_, mut b) in self.persistent.drain() {
             b.reuse();
             if self.built_pool.len() < BUILT_POOL_MOST {
@@ -872,6 +872,24 @@ impl State {
 /// an entry, so the byte-slot lists need no wider integer.
 type TableSlot = u16;
 const _: () = assert!(crate::tablefill::INDEX <= TableSlot::MAX as u32);
+
+/// Whether a bind reads a standing list with nothing owed as it is, without
+/// `State::stand` (`LARP_TABLE_QUICK=0` turns it off).
+/// shortcut: a local A/B knob, drop it once the quick way is measured.
+#[cfg(not(feature = "diagnostics"))]
+fn quick_standing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_TABLE_QUICK").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The fills of a persistent table seen so far; 0 for a transient one
+/// ([`Built::writes`]).
+fn writes_of(described: Described) -> u64 {
+    match described {
+        Described::Persistent(i) => crate::tablefill::writes(i),
+        _ => 0,
+    }
+}
 
 /// A view table's list of host view slots ([`State::table_lists`]): a word
 /// per slot of the table, the slot its entry's record names
@@ -1031,6 +1049,24 @@ struct SlotTable {
     table: u64,
     described: Described,
     built: Box<Built>,
+    /// The lists of other layouts built at this root slot before, most
+    /// recent first, at most [`SLOT_HISTORY`]: a fill of one of those
+    /// layouts is built from that list ([`SlotTable::recall`]), as from the
+    /// fill before. (The title alternates layouts at a slot: material A, B,
+    /// A, B.)
+    history: Vec<Box<Built>>,
+}
+
+/// The most lists of other layouts a [`SlotTable`] keeps.
+const SLOT_HISTORY: usize = 3;
+
+/// Whether a fill is built from the last list of its layout at its root
+/// slot, not only the list of the fill before (`LARP_TABLE_HISTORY=0`
+/// turns it off).
+/// shortcut: a local A/B knob, drop it once the history is measured.
+fn table_history() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_TABLE_HISTORY").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Max capacity kept per vector inside a [`Built`] across list resets.
@@ -1047,6 +1083,18 @@ fn reuse_built_vec<T>(v: &mut Vec<T>) {
 }
 
 impl Built {
+    /// Whether the list stands for a bind in title list part `part`, host
+    /// list `list`, live serial `live` and view heap `heap`, of a table
+    /// `described` so ([`State::stand`]).
+    fn stands(&self, part: u64, list: u64, live: u64, heap: usize, described: Described) -> bool {
+        self.made
+            && self.part == part
+            && self.list == list
+            && self.live == live
+            && self.heap == heap
+            && self.writes == writes_of(described)
+    }
+
     /// Empties the built list and drops oversized per-vector capacities so
     /// idle command lists do not retain megabytes of descriptor-table scratch.
     fn reuse(&mut self) {
@@ -1069,7 +1117,35 @@ impl SlotTable {
     fn forget(&mut self) {
         self.table = 0;
         self.described = Described::None;
+        self.reuse_lists();
+    }
+
+    /// Empties the list and those kept of other layouts (their room kept).
+    fn reuse_lists(&mut self) {
         self.built.reuse();
+        self.history.iter_mut().for_each(|b| b.reuse());
+    }
+
+    /// Before a fill of `layout` is bound here: where the list here is of
+    /// another layout, it is kept for a later fill of its own, and the
+    /// last list of `layout` kept here takes its place (`made`, so the
+    /// build is from it, [`State::stand`] checking it stands); with none,
+    /// a list not made does (the oldest kept, for its room).
+    fn recall(&mut self, layout: u64) {
+        if !self.built.made || self.built.layout == layout {
+            return;
+        }
+        let next = match self.history.iter().position(|b| b.made && b.layout == layout) {
+            Some(i) => self.history.remove(i),
+            None if self.history.len() == SLOT_HISTORY => {
+                let mut oldest = self.history.pop().unwrap_or_default();
+                oldest.made = false;
+                oldest
+            }
+            None => Box::default(),
+        };
+        let kept = std::mem::replace(&mut self.built, next);
+        self.history.insert(0, kept);
     }
 }
 
@@ -1720,6 +1796,11 @@ struct Picks<T = crate::shadow::Shadow> {
     by_entry: std::collections::BTreeSet<(u32, u32)>,
     /// The slots of each watched range.
     by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
+    /// The keys of `by_watch` in order, and the longest one ever kept (never
+    /// lowered), so a pass finds the watches a change meets by a range of
+    /// beginnings instead of trying every watch ([`Picks::watched`]).
+    watch_order: std::collections::BTreeSet<(u64, u64)>,
+    watch_max_len: u64,
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
     /// refreshes each copy over the span its views cover, and working the
@@ -1745,6 +1826,8 @@ impl<T> Default for Picks<T> {
             slots: Default::default(),
             by_entry: Default::default(),
             by_watch: Default::default(),
+            watch_order: Default::default(),
+            watch_max_len: 0,
             spans: Default::default(),
             views: 0,
             published: None,
@@ -1845,9 +1928,26 @@ impl<T> Picks<T> {
             at.remove(&slot);
             if at.is_empty() {
                 self.by_watch.remove(&was.watch);
+                self.watch_order.remove(&was.watch);
             }
         }
         Some(was)
+    }
+
+    /// Puts in `out` the slots of every watch that one of `changes` (in order
+    /// and apart, as [`joined`] gives them) meets, as [`meets`] says, some
+    /// more than once. A watch that meets `[start, end)` begins before `end`
+    /// and less than `watch_max_len` before `start`.
+    fn watched(&self, changes: &[(u64, u64)], out: &mut Vec<u32>) {
+        for &(start, end) in changes {
+            let from = (start.saturating_sub(self.watch_max_len), 0);
+            for watch in self.watch_order.range(from..(end, 0)) {
+                if start < watch.1 {
+                    debug_assert!(meets(changes, *watch));
+                    out.extend(self.by_watch[watch].iter().copied());
+                }
+            }
+        }
     }
 
     fn put(&mut self, slot: u32, picked: Picked<T>) {
@@ -1879,6 +1979,10 @@ impl<T> Picks<T> {
                 self.published = None;
             }
             self.views += 1;
+        }
+        let (start, end) = picked.watch;
+        if self.watch_order.insert((start, end)) {
+            self.watch_max_len = self.watch_max_len.max(end.saturating_sub(start));
         }
         self.by_watch.entry(picked.watch).or_default().insert(slot);
         self.slots.insert(slot, picked);
@@ -2629,6 +2733,7 @@ impl State {
     /// of the block from there on. The bytes are filled when the list is
     /// submitted, once per block and host list.
     fn upload_view(&mut self, list: &HostList, address: u64) -> Option<(ID3D12Resource, u64, u64, u64)> {
+        let _zone = larp_tracy::zone_fine!("draw: bind / upload_view");
         let block = self.upload_blocks.iter_mut().find(|b| b.start <= address && address - b.start < b.len)?;
         if block.copy.is_none() {
             let (buffer, offset, gpu, to) = list.scratch_view(block.len)?;
@@ -2823,6 +2928,9 @@ impl State {
         }
         let at = &mut slots[s];
         if let Some(layout) = crate::tablefill::noted(handle) {
+            if table_history() {
+                at.recall(layout);
+            }
             // (Whether the list of the fill before stands: a build from it.)
             at.built.prior = at.built.made;
             (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
@@ -3085,6 +3193,7 @@ impl State {
     }
 
     fn set_again(&mut self, list: &HostList) {
+        let _zone = larp_tracy::zone_fine!("draw: bind / set_again");
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -3121,6 +3230,7 @@ impl State {
     /// The user-data value of a root argument, as translated shaders read
     /// it: a table's byte offset in its heap, a constant's value.
     fn user_value(&self, compute: bool, slot: u8, root: RootType, dword: u32) -> u32 {
+        let _zone = larp_tracy::zone_fine!("draw: bind / user_value");
         match (self.roots_ref(compute).get(usize::from(slot)), root) {
             (Some(Root::Table(handle)), RootType::Table) => match self.heap_of(*handle) {
                 Some(heap) => (handle - heap.start) as u32,
@@ -3167,6 +3277,7 @@ impl State {
         dword: u32,
         memory: Option<&crate::memory::Ready>,
     ) -> u32 {
+        let _zone = larp_tracy::zone_fine!("draw: bind / host_word");
         use larp_shader::emit::{
             USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
             USER_ZERO,
@@ -3236,6 +3347,7 @@ impl State {
         compute: bool,
         writes: bool,
     ) -> Option<crate::memory::Ready> {
+        let _zone = larp_tracy::zone_fine!("draw: bind / memory_ready");
         let heap = match self.heaps[0] {
             0 => None,
             h => crate::descriptor::heap(h as This).host(),
@@ -3481,6 +3593,7 @@ impl State {
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         if self.host_heaps != self.heaps {
+            let _zone = larp_tracy::zone_fine!("draw: bind / heaps");
             let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
             let mut n = 0usize;
             for &h in &self.heaps {
@@ -3597,6 +3710,7 @@ impl State {
                 None
             };
             if let Some((param, dwords)) = stage.user_data {
+                let _zone = larp_tracy::zone_fine!("draw: bind / user data");
                 let mut values = std::mem::take(&mut self.scratch.values);
                 values.clear();
                 values.resize(dwords as usize, 0);
@@ -3628,6 +3742,7 @@ impl State {
             self.scratch.made = made;
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
+            let _zone_roots = larp_tracy::zone_fine!("draw: bind / root views");
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
                     if srv && slot == larp_shader::emit::SLOT_MEMORY {
@@ -3785,6 +3900,7 @@ impl State {
     /// shortcut: a root view has no size: the view, the refresh and the
     /// copy back cover all that is left of the title's buffer.
     fn root_uav(&mut self, list: &HostList, address: Option<u64>, param: u32, compute: bool, writes: bool) -> bool {
+        let _zone = larp_tracy::zone_fine!("draw: bind / root_uav");
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         let find = |a: u64| {
             let s = crate::descriptor::host::find_in_list(a, 1)?;
@@ -3878,6 +3994,7 @@ impl State {
     /// first megabyte was never brought up to date - meshes without bodies,
     /// exploded triangles.)
     fn root_srv(&mut self, list: &HostList, address: u64, size: u64, biased: bool) -> Option<u64> {
+        let _zone = larp_tracy::zone_fine!("draw: bind / root_srv");
         #[cfg(feature = "diagnostics")]
         let null = |why: u8| {
             crate::nullviews::path(crate::nullviews::PATH_ROOT);
@@ -3930,6 +4047,7 @@ impl State {
     /// view shifts by host slot (`larp_shader::emit::SLOT_SHIFTS`), held
     /// by `list`.
     fn view_shifts(&mut self, list: &HostList) -> Option<u64> {
+        let _zone = larp_tracy::zone_fine!("draw: bind / view_shifts");
         let id = list.id();
         if Self::fast_heap_tables()
             && self.heap_tables[1].0 == id
@@ -3972,6 +4090,7 @@ impl State {
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
     fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
+        let _zone = larp_tracy::zone_fine!("draw: bind / heap_buffers");
         let _zone = larp_tracy::zone_fine!("draw: heap buffer views pass");
         let id = list.id();
         if Self::fast_heap_tables()
@@ -4054,12 +4173,7 @@ impl State {
                 }
                 let released = slots.len();
                 if !changes.is_empty() {
-                    let changes = joined(changes);
-                    for (watch, at) in &picks.by_watch {
-                        if meets(&changes, *watch) {
-                            slots.extend(at.iter().copied());
-                        }
-                    }
+                    picks.watched(&joined(changes), &mut slots);
                 }
                 why[0] = written as u64;
                 why[1] = (released - written) as u64;
@@ -5357,6 +5471,7 @@ impl State {
     /// through the stage's lists; such a stage reads samplers alone through
     /// its tables.)
     fn sampler_tables(&self, list: &HostList, used: &[UsedResource], compute: bool) {
+        let _zone = larp_tracy::zone_fine!("draw: bind / sampler_tables");
         #[cfg(feature = "diagnostics")]
         let _whole = {
             use crate::descriptor::host::drawstat;
@@ -5389,6 +5504,7 @@ impl State {
         compute: bool,
         made: &mut Vec<(u8, u32)>,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        let _zone = larp_tracy::zone_fine!("draw: bind / table_lists");
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         #[cfg(feature = "diagnostics")]
@@ -5450,12 +5566,15 @@ impl State {
         // Live from here, before any look at a staged view
         // (`crate::descriptor::stage::Live`): what the lists name and made
         // readable stands while the state stays live.
+        let _zone_begin = larp_tracy::zone_fine!("draw: tl / live begin");
         let live = self.live.begin();
         self.seen.begin(list, live);
+        drop(_zone_begin);
         // The counts the lists stand under, before any record's slot is
         // loaded: a count that moves after this is found moved at the next
         // bind.
         let now = {
+            let _zone = larp_tracy::zone_fine!("draw: tl / counts now");
             let moved = crate::descriptor::stage::moved();
             self.seen.refreshes_now(list);
             self.seen.textures_now(list);
@@ -5529,13 +5648,36 @@ impl State {
                 }
                 &selected[..]
             };
+            let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
+            // A standing list with nothing owed and nothing of the bind's own
+            // to add (no twins, no bytes' slots, no entry past it): read as it
+            // is, without lending it out to `stand` (from VODKA's "zero-copy
+            // standing table fast path"). Diagnostics builds take the whole way.
+            #[cfg(not(feature = "diagnostics"))]
+            if quick_standing()
+                && let Some(built) = self.built_opt(compute, at)
+                && built.stands(self.part, list.id(), self.live.serial(), heap_key, described)
+                && built.counts == now
+                && built.owed == 0
+                && table_plan.half_dwords.is_empty()
+                && reach as usize <= built.words.len()
+                && (built.bytes.is_empty() || !(table_plan.every_slot || !table_plan.slot_bits.is_empty()))
+            {
+                crate::tablefill::add(crate::tablefill::N::Found, 1);
+                crate::tablefill::add(crate::tablefill::N::Skipped, 1);
+                let (len, chunk, offset) = (built.words.len(), built.chunk, built.offset);
+                starts.push(Placed { slot, source: Source::Table(at), len, chunk, offset });
+                continue;
+            }
             let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
-            let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
+            let stood = {
+                let _zone = larp_tracy::zone_fine!("draw: tl / stand");
+                self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built)
+            };
             self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
             stood?;
-            let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
             // The entries at which the shader is shown the unsigned twin of
             // a 16-bit float or signed view (`crate::halves`).
             let twins = if table_plan.half_dwords.is_empty() {
@@ -5548,9 +5690,13 @@ impl State {
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
+            // A stage that takes no word as a slot alone has none: the walk
+            // of the list's bytes' slots is skipped at its every bind.
+            let takes_slots = table_plan.every_slot || !table_plan.slot_bits.is_empty();
             let viewed: Vec<(u32, ResourceType)> = built
                 .bytes
                 .iter()
+                .take(if takes_slots { usize::MAX } else { 0 })
                 .filter(|&&k| {
                     let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
                     (table_plan.every_slot || slot) && reads.has(u32::from(k))
@@ -5630,6 +5776,7 @@ impl State {
         }
         // The stage's own lists, together.
         if !words.is_empty() {
+            let _zone = larp_tracy::zone_fine!("draw: tl / put own");
             let (chunk, offset) = self.put(list, heap_key, host, words)?;
             for p in starts.iter_mut() {
                 if let Source::Own(start) = p.source {
@@ -5644,6 +5791,7 @@ impl State {
         // is the bind's and the rest follow: three rounds at most, the
         // lists in the first chunk, then those in the second.
         let mut target = starts.iter().find(|p| matches!(p.source, Source::Own(_))).unwrap_or(&starts[0]).chunk;
+        let _zone_place = larp_tracy::zone_fine!("draw: tl / gather chunk");
         for _ in 0..3 {
             let away: usize = starts.iter().filter(|p| p.chunk != target).map(|p| p.len).sum();
             if away == 0 {
@@ -5684,6 +5832,7 @@ impl State {
                 crate::shows::listed(list_words, |slot| host.cpu(slot).ptr, || program_of(self.pipeline, t));
             }
         }
+        drop(_zone_place);
         let view = match self.list_views.get(&(heap_key, target)) {
             Some(&view) if starts.iter().all(|p| p.chunk == target) => view,
             _ => {
@@ -5726,20 +5875,13 @@ impl State {
         built: &mut Built,
     ) -> Option<()> {
         use crate::tablefill::{self, N};
-        let writes = match described {
-            Described::Persistent(i) => tablefill::writes(i),
-            _ => 0,
-        };
-        let stands = built.made
-            && built.part == self.part
-            && built.list == list.id()
-            && built.live == self.live.serial()
-            && built.heap == heap_key
-            && built.writes == writes;
+        let writes = writes_of(described);
+        let stands = built.stands(self.part, list.id(), self.live.serial(), heap_key, described);
         // The entries with a record: those in the heap ([`entries_in`]).
         let in_heap = entries_in(heap, table);
         let title = |k: u32| (k < in_heap).then_some(first + k);
         let handle = |k: u32| table + u64::from(k) * 32;
+        let _zone_build = (!stands).then(|| larp_tracy::zone_fine!("draw: tl / stand: build"));
         if !stands {
             // Built from the list of the fill before at this root slot
             // ([`Built`]), where that list would stand now but for the new
@@ -5847,6 +5989,7 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
+                let _zone_entry = larp_tracy::zone_fine!("draw: tl / build: entry");
                 let entry = match title(k).and_then(|_| bytes_word(list, host, handle(k))) {
                     Some(word) => {
                         built.bytes.push(slot);
@@ -5882,6 +6025,7 @@ impl State {
             // as a standing list's; not that of the entries found anew,
             // whose work this build did.)
         }
+        drop(_zone_build);
         if built.counts.moved != now.moved {
             // Taken again by the function that built it: a word that changed
             // (a staged view's slot moved) is written with the rest anew, as
@@ -5952,6 +6096,7 @@ impl State {
         }
         // The work owed by the entries this stage reads: those it names,
         // then those the bind selects beside them.
+        let _zone_work = larp_tracy::zone_fine!("draw: tl / stand: owed work");
         let mut worked = 0;
         let mut work = |state: &mut Self, built: &mut Built, k: u32| {
             let i = usize::from(built.at[k as usize]) - 1;
@@ -6060,6 +6205,7 @@ impl State {
         handle: u64,
         kind: ResourceType,
     ) -> Option<Lasts> {
+        let _zone = larp_tracy::zone_fine!("draw: tl / read_entry");
         use crate::descriptor::stage;
         if title.is_none() {
             return Some(Lasts::List);
@@ -6104,6 +6250,15 @@ impl State {
                 let pool = &mut self.built_pool;
                 self.persistent.entry(i).or_insert_with(|| pool.pop().unwrap_or_default())
             }
+        }
+    }
+
+    /// The list at `at`, if [`State::built_mut`] has made it.
+    #[cfg(not(feature = "diagnostics"))]
+    fn built_opt(&self, compute: bool, at: At) -> Option<&Built> {
+        match at {
+            At::Slot(slot) => self.table_slots[usize::from(compute)].get(usize::from(slot)).map(|s| &*s.built),
+            At::Persistent(i) => self.persistent.get(&i).map(|b| &**b),
         }
     }
 
@@ -6201,6 +6356,7 @@ impl State {
         read: bool,
         kept: Option<(Own, u32)>,
     ) -> Option<Entry> {
+        let _zone = larp_tracy::zone_fine!("draw: tl / list_entry");
         use crate::descriptor::stage::{self, Found, Got};
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -8080,6 +8236,57 @@ mod fixed_state_tests {
 mod tests {
     use super::*;
 
+    /// A slot keeps the lists of the layouts it alternates between: a fill
+    /// of a layout seen before gets that layout's list back (made, for a
+    /// build from it), a new layout a list not made, and the oldest kept
+    /// goes past [`SLOT_HISTORY`].
+    #[test]
+    fn slot_table_recalls_the_list_of_a_layout() {
+        let made = |layout| Box::new(Built { made: true, layout, ..Default::default() });
+        let mut at = SlotTable { built: made(1), ..Default::default() };
+        // Same layout: nothing moves.
+        at.recall(1);
+        assert_eq!((at.built.layout, at.history.len()), (1, 0));
+        // A new layout: a list not made, layout 1 kept.
+        at.recall(2);
+        assert!(!at.built.made);
+        assert_eq!(at.history.iter().map(|b| b.layout).collect::<Vec<_>>(), [1]);
+        // Built as layout 2, then layout 1 again: its list comes back.
+        at.built = made(2);
+        at.recall(1);
+        assert!(at.built.made && at.built.layout == 1);
+        assert_eq!(at.history.iter().map(|b| b.layout).collect::<Vec<_>>(), [2]);
+        // Past the most kept, the oldest goes and lends its room.
+        for layout in 3..=5 {
+            at.recall(layout);
+            at.built = made(layout);
+        }
+        // (Layout 2 was the oldest kept: it went at layout 5.)
+        assert_eq!(at.history.iter().map(|b| b.layout).collect::<Vec<_>>(), [4, 3, 1]);
+        assert!(at.history.iter().all(|b| b.made));
+        // A list not made is never recalled.
+        at.history[0].made = false;
+        let gone = at.history[0].layout;
+        at.recall(gone);
+        assert!(!at.built.made);
+    }
+
+    /// The standing check `stand` and the bind's quick way share: every
+    /// field must match, and a list not made never stands.
+    #[test]
+    fn built_stands_needs_every_field() {
+        let built = Built { made: true, part: 1, list: 2, live: 3, heap: 4, ..Default::default() };
+        let t = Described::Transient(7);
+        assert!(built.stands(1, 2, 3, 4, t));
+        assert!(!built.stands(9, 2, 3, 4, t));
+        assert!(!built.stands(1, 9, 3, 4, t));
+        assert!(!built.stands(1, 2, 9, 4, t));
+        assert!(!built.stands(1, 2, 3, 9, t));
+        assert!(!Built { made: false, ..built }.stands(1, 2, 3, 4, t));
+        // A transient table's list stands under no writes; one that holds some does not.
+        assert!(!Built { writes: 1, made: true, part: 1, list: 2, live: 3, heap: 4, ..Default::default() }.stands(1, 2, 3, 4, t));
+    }
+
     /// Valid draws keep the exact products the unchecked code computed:
     /// `rects * 3 * stride` (vertices) and `rects * 6 * stride` (scratch).
     #[test]
@@ -8327,6 +8534,51 @@ mod hud_scissors_reuse_tests {
 
 #[cfg(test)]
 mod picks_tests {
+    /// `Picks::watched` names the slots the full scan of `by_watch` named, as
+    /// slots are put, moved and taken (watches of every length, zero too).
+    #[test]
+    fn watched_matches_the_scan_of_every_watch() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut picks = Picks::<u32>::default();
+        for round in 0..400 {
+            let slot = next(64) as u32;
+            if next(4) == 0 {
+                picks.update(slot, None);
+            } else {
+                let start = next(10_000);
+                let len = if next(8) == 0 { next(5_000) } else { next(64) };
+                picks.update(slot, Some(Picked { copy: None, watch: (start, start + len), entry: None }));
+            }
+            let changes: Vec<(u64, u64)> = (0..next(6))
+                .map(|_| {
+                    let start = next(10_000);
+                    (start, start + next(300))
+                })
+                .collect();
+            let changes = super::joined(changes);
+            let mut got = Vec::new();
+            picks.watched(&changes, &mut got);
+            got.sort_unstable();
+            got.dedup();
+            let mut want: Vec<u32> = picks
+                .by_watch
+                .iter()
+                .filter(|(watch, _)| super::meets(&changes, **watch))
+                .flat_map(|(_, at)| at.iter().copied())
+                .collect();
+            want.sort_unstable();
+            want.dedup();
+            assert_eq!(got, want, "round {round}, changes {changes:?}");
+        }
+        assert_eq!(picks.watch_order.len(), picks.by_watch.len());
+    }
+
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 

@@ -44,6 +44,9 @@ tracy = ["larp-tracy/tracy"]
 # NVIDIA's Aftermath on Windows (`larp-gpu` `aftermath.rs`, `LARP_AFTERMATH`): built only
 # when asked for (`--features aftermath`).
 aftermath = ["larp-hle/aftermath"]
+# Only with `-C profile-generate` (PGO): writes the counts every 20 s, since the title
+# ends by TerminateProcess and the profiler's own write at exit never runs.
+pgo-dump = []
 
 [lints]
 workspace = true
