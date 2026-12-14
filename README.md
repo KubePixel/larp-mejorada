@@ -1,3 +1,46 @@
+# LarpCity Mejorada
+
+Compilación **no oficial** de [LarpCity](https://github.com/larpcity/larp) v1.3.1 (rama
+`release/amd-v1.3.1`) con cambios para bajar la carga del procesador en equipos con tarjeta AMD.
+No incluye el juego ni LarpCity: se añade a una instalación oficial que ya funciona.
+
+- **Descarga:** [Releases](https://github.com/KubePixel/larp-mejorada/releases)
+- **Instalación (a mano o con un asistente de IA):** [mejorada/INSTALAR-CON-IA.md](mejorada/INSTALAR-CON-IA.md)
+
+## Mejoras respecto a la v1.3.1 oficial
+
+| Cambio | Qué hace | Resultado medido |
+|---|---|---|
+| **Orden de las fases de render** (`apps/larp/src/phaseorder.rs`) | El juego reparte unas 80 fases de dibujo por cuadro entre sus hilos, siempre en el mismo orden, y las fases largas del final dejan a los demás hilos esperando. Ahora 3 de los 8 hilos adelantan la fase más larga que esté en cola; los otros 5 mantienen el orden que el juego necesita. | Con 8 hilos: 44,7 → 47,3 fps |
+| **8 hilos de dibujo en vez de 5** | El lanzador de AMD usa los 5 hilos del juego; el script de esta versión usa 8, que es donde el cambio anterior rinde. | Junto con el anterior: 43 → 49 fps |
+| **Cerrojo compartido en la tabla de descriptores** (`heapfeed.rs`) | Los hilos que solo leen ya no se bloquean entre sí. | Unos +3 fps |
+| **Camino rápido para tablas que no cambian** (`draw.rs`, `rt.rs`, `shadow.rs`) | Una tabla de recursos que sigue igual que en el dibujo anterior se lee tal cual, sin copiarla (idea del proyecto VODKA). | Sin medir por separado |
+| **Historial de tablas por material** (`draw.rs`) | Recuerda la tabla de cada material cuando el juego alterna entre dos en el mismo hueco. Incluido pero apagado en el script de arranque (`LARP_TABLE_HISTORY=0`): falta medirlo. | Sin medir |
+| **Compilación con PGO y LTO** | El exe se optimiza con un perfil grabado jugando. | Sin medir por separado |
+| **Cursor del mapa con ratón** (`gameinput/mouse.rs`) | Corrección del movimiento del cursor en el mapa. | Sin confirmar en el juego |
+
+Cómo se midió: Ryzen 7 7700X, Radeon RX 9070 XT (controlador 26.11.2), Windows 11, 1080p con FSR en
+calidad, límite de 60 fps, misma partida guardada (interior de una casa, unos 6.400 dibujos por
+cuadro), rondas alternadas entre versión nueva y anterior. Son fps reales del juego, sin contar los
+cuadros de la generación de fotogramas.
+
+En una sesión de 39 minutos jugando por la ciudad: sin cierres, mediana de 52,8 fps reales, con
+bajadas a unos 39 en las zonas de más de 9.000 dibujos por cuadro.
+
+## Límites
+
+- Probada en un solo PC. En otro equipo puede ganar menos, nada, o fallar.
+- El primer arranque con el exe nuevo puede cerrarse durante la carga (la tarjeta deja de responder,
+  fallo conocido del arranque en frío). Al abrirlo por segunda vez entra.
+- La mejora de fases solo se activa con la versión del juego para la que LarpCity 1.3.1 tiene
+  direcciones; con otra, funciona como la oficial.
+- Los cambios no están limitados a tarjetas AMD en el código, pero no se probaron con NVIDIA ni Intel.
+- El proyecto original no da soporte para esta compilación.
+
+Lo que sigue es el README del proyecto original.
+
+---
+
 # LarpCity (`larp`)
 
 [![CI](https://github.com/larpcity/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/larpcity/larp/actions/workflows/ci.yml)
