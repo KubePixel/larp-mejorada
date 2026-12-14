@@ -35,6 +35,9 @@ bajadas a unos 39 en las zonas de más de 9.000 dibujos por cuadro.
 - La mejora de fases solo se activa con la versión del juego para la que LarpCity 1.3.1 tiene
   direcciones; con otra, funciona como la oficial.
 - Los cambios no están limitados a tarjetas AMD en el código, pero no se probaron con NVIDIA ni Intel.
+- Para tarjetas con poca memoria de vídeo (menos de 16 GB) el script tiene el modo Series S
+  (`-SeriesS`). Arranca y entra al mundo sin cierres en la tarjeta de prueba, que tiene 16 GB; en
+  tarjetas de poca memoria no se ha probado.
 - El proyecto original no da soporte para esta compilación.
 
 Lo que sigue es el README del proyecto original.

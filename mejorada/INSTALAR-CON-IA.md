@@ -24,8 +24,9 @@ https://github.com/KubePixel/larp-mejorada
 1. **Tu copia del juego, ya descomprimida** en una carpeta que contiene `game_scarlett_master.exe`,
    los archivos `.rpf` y `data\ttdb\graphics\ttdb_graphics.ttpf`.
 2. **Windows 10 u 11** de 64 bits.
-3. **Tarjeta AMD Radeon con 12 GB de memoria o más.** Esta versión arranca siempre en modo
-   Series X. Con menos memoria, usa LarpCity oficial con `series-s.cmd`, no esta versión.
+3. **Tarjeta AMD Radeon.** Con 16 GB o más se usa el modo normal (Series X). Con menos memoria de
+   vídeo se usa el modo **Series S** (`-SeriesS`), que carga menos la tarjeta. Solo está probada en
+   una tarjeta de 16 GB, en los dos modos; en tarjetas con poca memoria no se ha probado.
 4. **Procesador con AVX2** (Intel de 2013 en adelante, cualquier Ryzen).
 5. **Unos 20 GB libres** en el disco donde vaya LarpCity (el paquete ocupa poco, pero la caché de
    sombreadores crece: en el PC de prueba ocupa 16,5 GB).
@@ -40,7 +41,7 @@ Solo estos, y solo desde estas direcciones:
 | Actualización oficial (solo si ya tienes una versión anterior) | https://github.com/larpcity/larp/releases/download/v1.3.1/larp-v1.3.1-amd-windows-amd-UPDATE.zip | `6F8BA3566C6250C236971159FBF3D913C2168178D2738FC8F3DC2D092F31C996` |
 | Mejorada, normal | https://github.com/KubePixel/larp-mejorada/releases/download/mejorada-1.3.1-r1/larp-mejorada.exe | `B713263EA04418766F5F356E1B3AE2062FBFC371F5018C0815C4AE83BB218493` |
 | Mejorada, beta para Ryzen 7000/9000 | https://github.com/KubePixel/larp-mejorada/releases/download/mejorada-1.3.1-r1-zen4-beta/larp-mejorada-zen4.exe | `4105D357A76F10E001F8EF451E26BECD4F51E38FD08350AB47A8DEEA564A96D7` |
-| Script de arranque (para las dos) | https://github.com/KubePixel/larp-mejorada/releases/download/mejorada-1.3.1-r1/jugar-mejorada.ps1 | `137E0600D744529EF1680FE487EBD18FA14FCDD6162B7727C86B58D837EDE1B2` |
+| Script de arranque (para las dos) | https://github.com/KubePixel/larp-mejorada/releases/download/mejorada-1.3.1-r1/jugar-mejorada.ps1 | `24C1326E857D2E2B608608556687ED2AD6DC294086AEA834A943DFB04A218286` |
 
 Los SHA-256 de los zip oficiales también están en `SHA256SUMS.txt` de la
 [release oficial v1.3.1](https://github.com/larpcity/larp/releases/tag/v1.3.1).
@@ -78,9 +79,11 @@ Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11
 Si sale más de una tarjeta, cuenta la dedicada (la de más memoria); una «Radeon Graphics» de
 pocos GB es la integrada del procesador.
 
-- **AVX2 `False`**, **ninguna tarjeta Radeon**, o la Radeon con **menos de 12 GB**: para. Esta
-  versión no es para este PC. Si la persona quiere, puede usar LarpCity oficial (parte A sola, con
-  `series-s.cmd` si la tarjeta tiene menos de 12 GB).
+- **AVX2 `False`** o **ninguna tarjeta Radeon**: para. Esta versión no es para este PC.
+- **Radeon con menos de 16 GB** (poca memoria de vídeo): usa el modo Series S. En la parte A, la
+  persona abre `series-s.cmd` en vez de `series-x.cmd`; en la parte B, **añade `-SeriesS`** a todos
+  los comandos y al acceso directo. Con 12 GB se puede probar después sin `-SeriesS`; con 8 o 10 GB,
+  siempre con `-SeriesS`.
 - **Procesador AMD con AVX-512 `True`** (Ryzen 7000/9000 y otros Zen 4 o Zen 5): puede usar la beta.
   En el PC de prueba ganó menos de 1 fps sobre la normal (48,8–49,7 frente a 48,2–49,0). Pregunta
   a la persona; si duda, la normal.
@@ -136,7 +139,8 @@ Debe responder `game folder: ...`.
 **A6. Límite de fps.** `Larp\options.ini` ya viene con `frame_rate = 60`. Cámbialo solo si la persona
 quiere otro límite (vale `30`, `40` o `60`). No cambies las otras líneas.
 
-**A7. Primer arranque oficial (lo hace la persona).** Que abra `Larp\series-x.cmd` con doble clic.
+**A7. Primer arranque oficial (lo hace la persona).** Que abra con doble clic `Larp\series-x.cmd`,
+o `Larp\series-s.cmd` si la tarjeta tiene poca memoria de vídeo (paso 0).
 Explícale lo que va a pasar:
 - La primera vez compila sombreadores durante mucho rato. El mando, el teclado y el ratón no
   responden hasta que el contador de arriba llega al 100 %: es normal.
@@ -155,7 +159,8 @@ dice otra versión, vuelve a la parte A. Pregunta a la persona si el oficial le 
 lo arregle primero.
 
 **B2. Elige el exe** según el paso 0: `larp-mejorada.exe` (normal) o `larp-mejorada-zen4.exe` (beta).
-En los comandos de abajo, **con la beta añade `-Exe larp-mejorada-zen4.exe`**.
+En los comandos de abajo, **con la beta añade `-Exe larp-mejorada-zen4.exe`** y **con poca memoria
+de vídeo añade `-SeriesS`** (paso 0). Se pueden combinar.
 
 **B3. Descarga y verifica** el exe elegido y `jugar-mejorada.ps1`. Si coinciden, `Unblock-File`
 sobre cada uno.
@@ -173,10 +178,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "D:\Juegos\Larp\jugar-mejora
 powershell -NoProfile -ExecutionPolicy Bypass -File "D:\Juegos\Larp\jugar-mejorada.ps1" -Exe larp-mejorada-zen4.exe -Precompile
 ```
 
-(El primero para la normal, el segundo para la beta.)
+(El primero para la normal, el segundo para la beta. Con poca memoria de vídeo, `-SeriesS` en
+cualquiera de los dos: `... -SeriesS -Precompile`.)
 
 **B6. Acceso directo** (si la persona quiere). Para la beta, añade `-Exe larp-mejorada-zen4.exe`
-al final de `Arguments`:
+al final de `Arguments`; con poca memoria de vídeo, `-SeriesS`:
 
 ```powershell
 $larp = 'D:\Juegos\Larp'
@@ -201,7 +207,7 @@ $s.Save()
 empieza por `render phases: 3 of the 8 recording threads`. Si no está, el juego es de otra versión:
 funcionará como el oficial, sin la mejora.
 
-El acceso oficial (`series-x.cmd`) sigue funcionando igual que antes; se puede alternar entre los
+El acceso oficial (`series-x.cmd` o `series-s.cmd`) sigue funcionando igual que antes; se puede alternar entre los
 dos. Comparten partidas y ajustes.
 
 ## Ajustes con los que se probó

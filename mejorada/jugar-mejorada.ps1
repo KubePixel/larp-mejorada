@@ -4,8 +4,10 @@
 #
 # This file goes in the package's Larp folder (beside options.ini), the exe in its bin folder.
 #   -Precompile  builds the pipelines and quits. Run it once before the first play.
+#   -SeriesS     the game sees an Xbox Series S, as with series-s.cmd: for cards with little video
+#                memory (under 12 GB). Without it, a Series X, as with series-x.cmd.
 # The log is logs\play-mejorada.log.
-param([switch]$Precompile, [string]$Exe = 'larp-mejorada.exe')
+param([switch]$Precompile, [switch]$SeriesS, [string]$Exe = 'larp-mejorada.exe')
 $ErrorActionPreference = 'Stop'
 $bin = Join-Path $PSScriptRoot 'bin'
 if (-not (Test-Path "$bin\launch.ps1")) { throw "no bin\launch.ps1 beside this file: it goes in the package's Larp folder" }
@@ -28,5 +30,5 @@ if ($Precompile) { $more += "`$env:LARP_PRELOAD = '1'" }
 $copy = $src.Replace($exeLine, "(Join-Path `$bin '$Exe')").Replace($logLine, "Join-Path `$logs 'play-$name.log'")
 $copy = $copy.Replace($after, (($more + $after) -join "`n"))
 Set-Content "$bin\launch-$name.ps1" $copy -Encoding utf8
-& "$bin\launch-$name.ps1"
+& "$bin\launch-$name.ps1" -SeriesS:$SeriesS
 exit $LASTEXITCODE
